@@ -45,6 +45,13 @@ inputs:
       registry (cr-<tenant>-<namespace>.<root-domain>), so docker push works.
     required: false
     default: "false"
+  docker-env:
+    description: >-
+      "false" to leave DOCKER_HOST, DOCKER_TLS_VERIFY and DOCKER_CERT_PATH
+      unset, so later steps still use the runner's own Docker, and take the
+      outputs instead.
+    required: false
+    default: "true"
 
 outputs:
   cert-path:
@@ -75,6 +82,7 @@ runs:
         ROOT_DOMAIN: ${{ inputs.root-domain }}
         AUDIENCE: ${{ inputs.audience }}
         REGISTRY: ${{ inputs.registry }}
+        DOCKER_ENV: ${{ inputs.docker-env }}
       run: |
         set -euo pipefail
         README="https://github.com/fanya-cloud/github-actions#finding-the-slugs"
@@ -141,15 +149,17 @@ runs:
           sudo cp "$CERTS/ca.pem" "/etc/docker/certs.d/$REGISTRY_HOST/ca.crt"
         fi
 
-        {
-          echo "DOCKER_HOST=tcp://$DOCKER_API_HOST:443"
-          echo "DOCKER_TLS_VERIFY=1"
-          echo "DOCKER_CERT_PATH=$CERTS"
-        } >> "$GITHUB_ENV"
+        if [ "$DOCKER_ENV" != "false" ]; then
+          {
+            echo "DOCKER_HOST=tcp://$DOCKER_API_HOST:443"
+            echo "DOCKER_TLS_VERIFY=1"
+            echo "DOCKER_CERT_PATH=$CERTS"
+          } >> "$GITHUB_ENV"
+        fi
         {
           echo "cert-path=$CERTS"
           echo "username=$USERNAME"
           echo "docker-host=tcp://$DOCKER_API_HOST:443"
           echo "registry-host=$REGISTRY_HOST"
         } >> "$GITHUB_OUTPUT"
-        echo "Fanya certificate issued to ${USERNAME:-the CI user}, valid for three hours; DOCKER_HOST is tcp://$DOCKER_API_HOST:443."
+        echo "Fanya certificate issued to ${USERNAME:-the CI user}, valid for three hours, for tcp://$DOCKER_API_HOST:443."

@@ -69,6 +69,31 @@ To push images to the namespace's container registry as well:
 `registry: true` puts the certificate where dockerd looks for the registry's client certificates
 (`/etc/docker/certs.d/<registry host>/`), which needs `sudo`, as on GitHub's hosted runners.
 
+When later steps need the runner's own Docker, e.g. to pull an image from elsewhere and push it to Fanya's registry,
+set `docker-env: false` and point only the deploy step at Fanya:
+
+```yaml
+      - id: fanya
+        uses: fanya-cloud/github-actions/certificate@<full commit sha>  # v1
+        with:
+          tenant: ${{ vars.FANYA_TENANT }}
+          namespace: ${{ vars.FANYA_NAMESPACE }}
+          provider: ${{ vars.FANYA_PROVIDER }}
+          registry: true
+          docker-env: false
+
+      - run: |
+          docker pull ghcr.io/my-org/app:${{ github.sha }}
+          docker tag ghcr.io/my-org/app:${{ github.sha }} ${{ steps.fanya.outputs.registry-host }}/app:${{ github.sha }}
+          docker push ${{ steps.fanya.outputs.registry-host }}/app:${{ github.sha }}
+
+      - env:
+          DOCKER_HOST: ${{ steps.fanya.outputs.docker-host }}
+          DOCKER_TLS_VERIFY: "1"
+          DOCKER_CERT_PATH: ${{ steps.fanya.outputs.cert-path }}
+        run: docker stack deploy -c compose.yaml app
+```
+
 The job needs `permissions: id-token: write`. Grant it on the deploy job only, not the whole workflow. Pin the action
 to a full commit SHA, like any third-party action.
 
@@ -84,6 +109,7 @@ to a full commit SHA, like any third-party action.
 | `root-domain`    | no       | `fanya.cloud`                    | The domain Fanya runs under.                                                |
 | `audience`       | no       | `https://<tenant>.<root-domain>` | The audience of the OIDC token: the provider's client ID.                   |
 | `registry`       | no       | `false`                          | `true` to install the certificate for the namespace's container registry.   |
+| `docker-env`     | no       | `true`                           | `false` to leave `DOCKER_HOST` & co. unset; use the outputs instead.        |
 
 ### Outputs
 
