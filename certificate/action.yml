@@ -1,0 +1,155 @@
+name: Fanya client certificate
+description: >-
+  Trades the job's GitHub OIDC token for a short-lived Fanya client certificate
+  and points the Docker CLI at a Fanya namespace.
+author: Fanya
+
+branding:
+  icon: lock
+  color: blue
+
+inputs:
+  tenant:
+    description: The tenant's slug, the first label of the console's hostname (<tenant>.fanya.cloud).
+    required: true
+  namespace:
+    description: The slug of the namespace to deploy to, as in /ui/<namespace>/-/ in the console's URLs.
+    required: true
+  pool:
+    description: The slug of the user pool that holds the GitHub Actions identity provider.
+    required: false
+    default: deployers
+  provider:
+    description: The slug of the GitHub Actions identity provider.
+    required: false
+    default: github_actions
+  pool-namespace:
+    description: >-
+      The slug of the namespace the user pool belongs to, when the namespace
+      deploys through a pool it inherits from a parent. Defaults to `namespace`.
+    required: false
+    default: ""
+  root-domain:
+    description: The domain Fanya runs under.
+    required: false
+    default: fanya.cloud
+  audience:
+    description: >-
+      The audience to request the OIDC token for: the provider's client ID.
+      Defaults to https://<tenant>.<root-domain>.
+    required: false
+    default: ""
+  registry:
+    description: >-
+      "true" to also install the certificate for the namespace's container
+      registry (cr-<tenant>-<namespace>.<root-domain>), so docker push works.
+    required: false
+    default: "false"
+
+outputs:
+  cert-path:
+    description: The directory holding key.pem, cert.pem and ca.pem (also exported as DOCKER_CERT_PATH).
+    value: ${{ steps.certificate.outputs.cert-path }}
+  username:
+    description: The Fanya CI user the certificate was issued to.
+    value: ${{ steps.certificate.outputs.username }}
+  docker-host:
+    description: The namespace's Docker API (also exported as DOCKER_HOST).
+    value: ${{ steps.certificate.outputs.docker-host }}
+  registry-host:
+    description: The namespace's container registry.
+    value: ${{ steps.certificate.outputs.registry-host }}
+
+runs:
+  using: composite
+  steps:
+    - id: certificate
+      name: Get a Fanya client certificate
+      shell: bash
+      env:
+        TENANT: ${{ inputs.tenant }}
+        NAMESPACE: ${{ inputs.namespace }}
+        POOL: ${{ inputs.pool }}
+        PROVIDER: ${{ inputs.provider }}
+        POOL_NAMESPACE: ${{ inputs.pool-namespace }}
+        ROOT_DOMAIN: ${{ inputs.root-domain }}
+        AUDIENCE: ${{ inputs.audience }}
+        REGISTRY: ${{ inputs.registry }}
+      run: |
+        set -euo pipefail
+        README="https://github.com/fanya-cloud/github-actions#finding-the-slugs"
+
+        for name in TENANT NAMESPACE POOL PROVIDER ROOT_DOMAIN; do
+          if [ -z "${!name}" ]; then
+            echo "::error title=Fanya::The input ${name,,} is empty. See $README"
+            exit 1
+          fi
+        done
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "::error title=Fanya::No OIDC token available. Give the job 'permissions: id-token: write'."
+          exit 1
+        fi
+
+        POOL_NAMESPACE="${POOL_NAMESPACE:-$NAMESPACE}"
+        TENANT_HOST="$TENANT.$ROOT_DOMAIN"
+        AUDIENCE="${AUDIENCE:-https://$TENANT_HOST}"
+        PROVIDER_URL="https://$TENANT_HOST/auth/$POOL_NAMESPACE/-/$POOL/$PROVIDER"
+        DOCKER_API_HOST="dkr-$TENANT-$NAMESPACE.$ROOT_DOMAIN"
+        REGISTRY_HOST="cr-$TENANT-$NAMESPACE.$ROOT_DOMAIN"
+
+        explain() {
+          case "$1" in
+            401) echo "The token was refused: is the audience '$AUDIENCE' the provider's client ID?" ;;
+            403) echo "The token does not pass the provider's access rules, or the provider has no repository rule." ;;
+            404) echo "No GitHub Actions provider '$PROVIDER' in pool '$POOL' of namespace '$POOL_NAMESPACE'. Check the slugs: $README" ;;
+            *) echo "Fanya answered HTTP $1." ;;
+          esac
+        }
+
+        TOKEN=$(curl -sSf -G -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          --data-urlencode "audience=$AUDIENCE" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
+        echo "::add-mask::$TOKEN"
+
+        CERTS="$RUNNER_TEMP/fanya"
+        mkdir -p "$CERTS"
+        chmod 700 "$CERTS"
+        openssl req -new -newkey rsa:2048 -nodes -subj "/CN=github-actions" \
+          -keyout "$CERTS/key.pem" -out "$CERTS/client.csr" 2>/dev/null
+        chmod 600 "$CERTS/key.pem"
+
+        STATUS=$(curl -sS -o "$CERTS/cert.pem" -D "$CERTS/headers.txt" -w '%{http_code}' \
+          -H "Authorization: Bearer $TOKEN" -F csr=@"$CERTS/client.csr" "$PROVIDER_URL/auth_sign_csr")
+        if [ "$STATUS" != 200 ]; then
+          echo "::error title=Fanya::Could not get a certificate from $PROVIDER_URL/auth_sign_csr. $(explain "$STATUS")"
+          cat "$CERTS/cert.pem" >&2 || true
+          rm -f "$CERTS/cert.pem"
+          exit 1
+        fi
+        USERNAME=$(grep -i '^x-fanya-username:' "$CERTS/headers.txt" | cut -d: -f2- | tr -d ' \r' || true)
+
+        STATUS=$(curl -sS -o "$CERTS/ca.pem" -w '%{http_code}' "$PROVIDER_URL/ca.pem")
+        if [ "$STATUS" != 200 ]; then
+          echo "::error title=Fanya::Could not get the CA bundle from $PROVIDER_URL/ca.pem. $(explain "$STATUS")"
+          exit 1
+        fi
+        rm -f "$CERTS/client.csr" "$CERTS/headers.txt"
+
+        if [ "$REGISTRY" = "true" ]; then
+          sudo mkdir -p "/etc/docker/certs.d/$REGISTRY_HOST"
+          sudo cp "$CERTS/cert.pem" "/etc/docker/certs.d/$REGISTRY_HOST/client.cert"
+          sudo cp "$CERTS/key.pem" "/etc/docker/certs.d/$REGISTRY_HOST/client.key"
+          sudo cp "$CERTS/ca.pem" "/etc/docker/certs.d/$REGISTRY_HOST/ca.crt"
+        fi
+
+        {
+          echo "DOCKER_HOST=tcp://$DOCKER_API_HOST:443"
+          echo "DOCKER_TLS_VERIFY=1"
+          echo "DOCKER_CERT_PATH=$CERTS"
+        } >> "$GITHUB_ENV"
+        {
+          echo "cert-path=$CERTS"
+          echo "username=$USERNAME"
+          echo "docker-host=tcp://$DOCKER_API_HOST:443"
+          echo "registry-host=$REGISTRY_HOST"
+        } >> "$GITHUB_OUTPUT"
+        echo "Fanya certificate issued to ${USERNAME:-the CI user}, valid for three hours; DOCKER_HOST is tcp://$DOCKER_API_HOST:443."
